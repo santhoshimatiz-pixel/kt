@@ -4,53 +4,36 @@ iMatiz Technology - Performance Evaluation Test
 
 Flow
 ----
-1. Employee enters NAME + EMAIL on the start page.
-2. A mail is sent to the employee: "You are attending the Performance Evaluation
-   Test - <Month Year>" with the date and time.
-3. Test starts. Same rules as before: switching tab / minimising / leaving the
-   window terminates the session.
-4. If a session was terminated, the employee enters the same email again and sees
-   "Your last session was terminated - this is attempt N" with a CONTINUE button.
-   The test continues from the same question with the same answers and the
-   remaining time.
-5. When the test is finished (or time runs out):
-     - the employee gets ONLY their own result by mail
-     - ADMIN_EMAIL (santhoshkumar@imatiz.com) gets every employee's result,
-       with the full Excel sheet attached
+1. Employee enters only their NAME on the start page. No email, no OTP, no ID.
+2. Test starts. Switching tab / minimising / leaving the window terminates the
+   session.
+3. If a session was terminated, the employee enters the same name again and
+   sees "Your last session was terminated - this is attempt N" with a CONTINUE
+   button. The test continues from the same question with the same answers and
+   the remaining time.
+4. When the test is finished (or time runs out):
+     - the employee sees ONLY their own result on the screen
      - the result is saved in performance_results.xlsx
        (sheet "Results" = final scores, sheet "Activity Log" = start /
         terminated / resumed / completed events)
+     - the admin downloads that Excel from  /admin  (password = ADMIN_PASSWORD)
 
-Mail setup (once)
------------------
-Your PC : fill in GMAIL_APP_PASSWORD in the "GMAIL SETTINGS" section below,
-          then run:  python app.py
-Render  : set GMAIL_APP_PASSWORD in Render > Environment (see README.md).
-
-If the password is left empty, mails are not sent; they are saved as .html files
-in the "outbox" folder instead so you can still test everything.
+No mails are sent at all.
 """
 
-from flask import Flask, render_template_string, request, session, redirect, url_for
+from flask import Flask, render_template_string, request, session, redirect, url_for, send_file
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from email.mime.application import MIMEApplication
-from email.mime.image import MIMEImage
-import base64
 from datetime import datetime
 import pandas as pd
 import threading
-import smtplib
 import secrets
-import hashlib
 import hmac
 import random
-import html
 import json
 import time
 import csv
+import io
 import os
 import re
 
@@ -73,48 +56,24 @@ EXCEL_FILE = os.path.join(BASE_DIR, "questions.xlsx")       # questions (comes f
 RESULT_FILE = os.path.join(DATA_DIR, "performance_results.xlsx")
 PENDING_FILE = os.path.join(DATA_DIR, "performance_results_pending.csv")
 STATE_FILE = os.path.join(DATA_DIR, "test_sessions.json")   # running/terminated tests
-OUTBOX_DIR = os.path.join(DATA_DIR, "outbox")               # mails when SMTP is off
 
 TEST_NAME = "Performance Evaluation Test"
 COMPANY = "iMatiz Technology"
 EXAM_DURATION_SECONDS = 30 * 60          # 30 minutes
 ALLOW_RETAKE_SAME_MONTH = False          # True = can take the test again after completing
-OTP_VALID_SECONDS = 60                   # OTP expires after this many seconds -> "Resend OTP"
-OTP_MAX_WRONG = 3                        # wrong OTP entries allowed before a new OTP is needed
 
-# Every employee's result is sent to this mail id
-ADMIN_EMAIL = "santhoshkumar@imatiz.com"
-
-# ┌──────────────────────────── GMAIL SETTINGS ────────────────────────────┐
-# │ All mails (start mail + result mails) are sent FROM this Gmail ID.      │
-# │ GMAIL_APP_PASSWORD must be a Gmail *App Password* (16 letters), NOT the │
-# │ normal Gmail login password:                                            │
-# │   Google Account > Security > 2-Step Verification (turn ON)             │
-# │   > App passwords > create one > copy the 16 letters here.              │
-# │ Spaces in the app password are fine (they are removed automatically).   │
-# └─────────────────────────────────────────────────────────────────────────┘
-#
-# The password stays HERE in this one place. Two ways to give it:
-#   1) Render (recommended): Render > your service > Environment > add
-#      GMAIL_APP_PASSWORD = your 16-letter app password. Nothing goes to GitHub.
-#   2) Paste it between the quotes below. Only do this if the GitHub repo is
-#      PRIVATE - anyone who can see the repo can read it.
-GMAIL_ID = os.environ.get("GMAIL_ID", "santhoshimatiz@gmail.com")
-GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD") or ""   # e.g. "abcd efgh ijkl mnop"
-
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
-SENDER_EMAIL = GMAIL_ID.strip()
-SENDER_PASSWORD = GMAIL_APP_PASSWORD.replace(" ", "").strip()
+# Password for the /admin page (download the results Excel).
+# Set it in Render > Environment > ADMIN_PASSWORD, or type it between the quotes
+# (only if the GitHub repo is PRIVATE). Empty = /admin page is switched off.
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or ""
 
 RESULT_HEADERS = [
-    "Date & Time", "Employee Name", "Email", "Test Month", "Status",
+    "Date & Time", "Employee Name", "Test Month", "Status",
     "Correct Answers", "Wrong Answers", "Answered Questions", "Skipped Questions",
     "Total Questions", "Score %", "Attempts", "Times Terminated", "Time Taken (mm:ss)",
 ]
-LOG_HEADERS = ["Date & Time", "Employee Name", "Email", "Test Month", "Event", "Attempt", "Details"]
+LOG_HEADERS = ["Date & Time", "Employee Name", "Test Month", "Event", "Attempt", "Details"]
 
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
 _state_lock = threading.Lock()
 _excel_lock = threading.Lock()
@@ -194,19 +153,19 @@ def _write_states(states):
     os.replace(tmp, STATE_FILE)
 
 
-def state_key(email, test_month=None):
-    return f"{test_month or current_test_month()}|{email.lower()}"
+def state_key(emp_id, test_month=None):
+    return f"{test_month or current_test_month()}|{emp_id.upper()}"
 
 
-def get_state(email):
+def get_state(emp_id):
     with _state_lock:
-        return _read_states().get(state_key(email))
+        return _read_states().get(state_key(emp_id))
 
 
 def save_state(st):
     with _state_lock:
         states = _read_states()
-        states[state_key(st["email"], st["test_month"])] = st
+        states[state_key(st["emp_id"], st["test_month"])] = st
         _write_states(states)
 
 
@@ -220,11 +179,11 @@ def remaining_seconds(st):
 def current_session_state():
     """State for this browser, or None if the browser's session is no longer valid
     (e.g. the test was continued in another tab/browser)."""
-    email = session.get("email")
+    emp_id = session.get("emp_id")
     token = session.get("token")
-    if not email or not token:
+    if not emp_id or not token:
         return None
-    st = get_state(email)
+    st = get_state(emp_id)
     if not st or st.get("token") != token or st.get("status") != "in_progress":
         return None
     return st
@@ -284,264 +243,10 @@ def excel_write(sheet_name, values):
 
 def log_event(st, event, details=""):
     excel_write("Activity Log", [
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"), st["name"], st["email"],
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"), st["name"],
         month_label(st["test_month"]), event, st.get("attempts", 1), details,
     ])
 
-
-# ════════════════════════════════════════════════════════════════════
-#  EMAIL
-# ════════════════════════════════════════════════════════════════════
-def _safe_header(text):
-    return re.sub(r"[\r\n]+", " ", text)
-
-
-def send_email_async(to_email, subject, body_html, attachment_path=None):
-    """Send in a background thread so the page does not wait for the mail server."""
-    subject = _safe_header(subject)
-    attachment = None
-    if attachment_path and os.path.exists(attachment_path):
-        with _excel_lock:
-            with open(attachment_path, "rb") as f:
-                attachment = (os.path.basename(attachment_path), f.read())
-
-    def send():
-        msg = MIMEMultipart("mixed")
-        msg["From"] = f"{COMPANY} <{SENDER_EMAIL}>"
-        msg["To"] = to_email
-        msg["Subject"] = subject
-        related = MIMEMultipart("related")
-        related.attach(MIMEText(body_html, "html", "utf-8"))
-        logo = MIMEImage(base64.b64decode(LOGO_PNG_B64), "png")
-        logo.add_header("Content-ID", "<imatizlogo>")
-        logo.add_header("Content-Disposition", "inline", filename="imatiz-logo.png")
-        related.attach(logo)
-        msg.attach(related)
-        if attachment:
-            part = MIMEApplication(attachment[1], Name=attachment[0])
-            part["Content-Disposition"] = f'attachment; filename="{attachment[0]}"'
-            msg.attach(part)
-
-        if not SENDER_PASSWORD:
-            os.makedirs(OUTBOX_DIR, exist_ok=True)
-            fname = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{re.sub(r'[^A-Za-z0-9]+', '_', to_email)}.html"
-            with open(os.path.join(OUTBOX_DIR, fname), "w", encoding="utf-8") as f:
-                f.write(f"<!-- To: {html.escape(to_email)} | Subject: {html.escape(subject)}"
-                        f"{' | Attachment: ' + attachment[0] if attachment else ''} -->\n"
-                        + body_html.replace("cid:imatizlogo", "data:image/png;base64," + LOGO_PNG_B64))
-            print(f"[MAIL NOT SENT - GMAIL_APP_PASSWORD is empty] saved to outbox/{fname}  ({subject} -> {to_email})")
-            return
-        try:
-            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30) as server:
-                server.starttls()
-                server.login(SENDER_EMAIL, SENDER_PASSWORD)
-                server.send_message(msg)
-            print(f"Mail sent to {to_email}: {subject}")
-        except smtplib.SMTPAuthenticationError:
-            print(f"Failed to send mail to {to_email}: Gmail login failed. Check GMAIL_ID and "
-                  f"GMAIL_APP_PASSWORD (app.py or Render Environment). It must be an App Password, "
-                  f"not the normal password.")
-        except smtplib.SMTPException as e:
-            print(f"Failed to send mail to {to_email}: {e}")
-        except OSError as e:
-            print(f"Failed to send mail to {to_email}: cannot reach {SMTP_SERVER}:{SMTP_PORT} ({e}). "
-                  f"On Render, FREE instances block mail ports 465/587 - use a paid instance.")
-        except Exception as e:
-            print(f"Failed to send mail to {to_email}: {e}")
-
-    threading.Thread(target=send, daemon=True).start()
-
-
-BRAND = "#0b3a82"
-BRAND_LIGHT = "#eaf1fd"
-
-
-def _mail_wrap(title, inner, preheader=""):
-    """Professional, table-based layout that renders well in Gmail / Outlook."""
-    year = datetime.now().year
-    return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
-<body style="margin:0;padding:0;background:#f3f5f9;font-family:'Segoe UI',Roboto,Arial,sans-serif;color:#1f2937;">
-<span style="display:none;max-height:0;overflow:hidden;">{html.escape(preheader)}</span>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f5f9;padding:28px 12px;">
-<tr><td align="center">
-  <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e5e7eb;">
-    <tr><td style="background:{BRAND};padding:22px 32px;">
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
-        <td style="width:52px;"><div style="width:48px;height:48px;border-radius:10px;background:#ffffff;text-align:center;">
-          <img src="cid:imatizlogo" width="40" height="40" alt="iMatiz" style="display:inline-block;margin-top:4px;border:0;"></div></td>
-        <td style="padding-left:12px;">
-          <div style="color:#ffffff;font-size:19px;font-weight:700;letter-spacing:.2px;">{COMPANY}</div>
-          <div style="color:#c7d7f5;font-size:13px;margin-top:2px;">{TEST_NAME}</div>
-        </td>
-      </tr></table>
-    </td></tr>
-    <tr><td style="padding:30px 32px 8px;">
-      <h1 style="margin:0 0 18px;font-size:21px;color:#111827;font-weight:600;">{title}</h1>
-      {inner}
-    </td></tr>
-    <tr><td style="padding:18px 32px 26px;">
-      <p style="margin:0;font-size:14px;color:#374151;">Regards,<br><strong>HR &amp; Assessment Team</strong><br>{COMPANY}</p>
-    </td></tr>
-    <tr><td style="background:#f9fafb;border-top:1px solid #e5e7eb;padding:16px 32px;font-size:12px;color:#9ca3af;text-align:center;">
-      This is an automatically generated email. Please do not reply.<br>
-      &copy; {year} {COMPANY}. Confidential &ndash; intended only for the addressee.
-    </td></tr>
-  </table>
-</td></tr></table></body></html>"""
-
-
-def _row(label, value, color=None):
-    style = f"color:{color};font-weight:600;" if color else "color:#111827;"
-    return (f'<tr><td style="padding:10px 14px;border-bottom:1px solid #eef0f3;color:#6b7280;font-size:14px;width:42%;">{label}</td>'
-            f'<td style="padding:10px 14px;border-bottom:1px solid #eef0f3;font-size:14px;{style}">{value}</td></tr>')
-
-
-def _table(rows_html):
-    return (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            f'style="border:1px solid #e5e7eb;border-radius:8px;border-collapse:separate;margin:6px 0 20px;">{rows_html}</table>')
-
-
-def send_otp_mail(name, email, otp, resuming=False):
-    """'Assessment Attendance Confirmation' mail with the one-time password."""
-    now = datetime.now()
-    month = month_label(current_test_month())
-    name_h = html.escape(name)
-    action = "continue your assessment" if resuming else "start your assessment"
-    inner = f"""
-  <p style="font-size:15px;line-height:1.6;margin:0 0 14px;">Dear {name_h},</p>
-  <p style="font-size:15px;line-height:1.6;margin:0 0 18px;">
-    This is to confirm that you are attending the <strong>{TEST_NAME} &ndash; {month}</strong>.
-    Please use the One-Time Password (OTP) below to {action}.</p>
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{BRAND_LIGHT};border-radius:8px;margin:4px 0 18px;">
-    <tr><td style="padding:22px;text-align:center;">
-      <div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:#4b5563;">Your OTP</div>
-      <div style="font-size:36px;font-weight:700;letter-spacing:10px;color:{BRAND};margin:6px 0 6px;font-family:Consolas,'Courier New',monospace;">{otp}</div>
-      <div style="font-size:13px;color:#b91c1c;font-weight:600;">Valid for {OTP_VALID_SECONDS} seconds only</div>
-    </td></tr></table>
-  {_table(
-      _row("Candidate name", name_h) +
-      _row("Email ID", html.escape(email)) +
-      _row("Assessment", f"{TEST_NAME} &ndash; {month}") +
-      _row("Date", now.strftime("%d %B %Y, %A")) +
-      _row("Time", now.strftime("%I:%M %p")) +
-      _row("Duration", f"{EXAM_DURATION_SECONDS // 60} minutes"))}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 8px;">
-    <tr><td style="background:#fff8e6;border-left:4px solid #d97706;padding:14px 16px;border-radius:6px;font-size:13.5px;line-height:1.6;color:#7c4a03;">
-      <strong>Assessment guidelines</strong><br>
-      &bull; Do not share this OTP with anyone.<br>
-      &bull; If the OTP expires, click <em>Resend OTP</em> on the test page to get a new one.<br>
-      &bull; Do not switch tabs, minimise, or click outside the test window &ndash; the session will be terminated.<br>
-      &bull; If your session is terminated, sign in again with the same email ID to continue.<br>
-      &bull; Your result will be emailed to you once the assessment is submitted.
-    </td></tr></table>
-  <p style="font-size:13px;color:#6b7280;margin:12px 0 0;">If you did not request this, please ignore this email.</p>"""
-    send_email_async(email,
-                     f"OTP {otp} - Assessment Attendance Confirmation - {TEST_NAME} {month} | {COMPANY}",
-                     _mail_wrap("Assessment Attendance Confirmation", inner,
-                                f"Your OTP is {otp} (valid for {OTP_VALID_SECONDS} seconds)"))
-
-
-# ════════════════════════════════════════════════════════════════════
-#  OTP (kept in server memory, never in the browser)
-# ════════════════════════════════════════════════════════════════════
-_otps = {}
-_otp_lock = threading.Lock()
-
-
-def _otp_hash(email, otp):
-    return hashlib.sha256(f"{app.secret_key}|{email}|{otp}".encode()).hexdigest()
-
-
-def issue_otp(name, email, resuming=False):
-    otp = f"{secrets.randbelow(1000000):06d}"
-    with _otp_lock:
-        _otps[email] = {"hash": _otp_hash(email, otp), "expires": time.time() + OTP_VALID_SECONDS,
-                        "wrong": 0, "name": name}
-    send_otp_mail(name, email, otp, resuming)
-    print(f"OTP issued for {email}")
-
-
-def otp_seconds_left(email):
-    with _otp_lock:
-        rec = _otps.get(email)
-        return max(0, int(round(rec["expires"] - time.time()))) if rec else 0
-
-
-def check_otp(email, entered):
-    """Returns (ok, message)."""
-    with _otp_lock:
-        rec = _otps.get(email)
-        if not rec:
-            return False, "OTP is invalid. Please click Resend OTP to get a new one."
-        if time.time() > rec["expires"]:
-            _otps.pop(email, None)
-            return False, "OTP has expired. Please click Resend OTP to get a new one."
-        if not hmac.compare_digest(rec["hash"], _otp_hash(email, entered)):
-            rec["wrong"] += 1
-            if rec["wrong"] >= OTP_MAX_WRONG:
-                _otps.pop(email, None)
-                return False, "Too many wrong attempts. This OTP is now invalid &ndash; please click Resend OTP."
-            left = OTP_MAX_WRONG - rec["wrong"]
-            return False, f"Incorrect OTP. {left} attempt{'s' if left != 1 else ''} left."
-        _otps.pop(email, None)
-        return True, ""
-
-
-def _score_block(r):
-    ok = r["Status"] == "Completed"
-    pill_bg, pill_fg = ("#e7f6ec", "#15803d") if ok else ("#fdecec", "#b91c1c")
-    return f"""
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{BRAND_LIGHT};border-radius:8px;margin:4px 0 18px;">
-    <tr><td style="padding:20px;text-align:center;">
-      <div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:#4b5563;">Score</div>
-      <div style="font-size:34px;font-weight:700;color:{BRAND};margin:4px 0;">{r['Correct Answers']} / {r['Total Questions']}</div>
-      <div style="font-size:15px;color:#374151;">{r['Score %']}%</div>
-      <div style="display:inline-block;margin-top:10px;padding:4px 12px;border-radius:20px;background:{pill_bg};color:{pill_fg};font-size:12px;font-weight:600;">{html.escape(r['Status'])}</div>
-    </td></tr></table>"""
-
-
-def _result_rows(r):
-    return _table(
-        _row("Candidate name", html.escape(r["Employee Name"])) +
-        _row("Email ID", html.escape(r["Email"])) +
-        _row("Assessment", f"{TEST_NAME} &ndash; {r['Test Month']}") +
-        _row("Submitted on", r["Date & Time"]) +
-        _row("Correct answers", r["Correct Answers"], "#15803d") +
-        _row("Wrong answers", r["Wrong Answers"], "#b91c1c") +
-        _row("Questions answered", r["Answered Questions"]) +
-        _row("Questions skipped", r["Skipped Questions"]) +
-        _row("Time taken", r["Time Taken (mm:ss)"]) +
-        _row("Attempts", r["Attempts"]) +
-        _row("Sessions terminated", r["Times Terminated"]))
-
-
-def send_result_mails(r):
-    # 1) Employee: only their own result
-    inner = f"""
-  <p style="font-size:15px;line-height:1.6;margin:0 0 14px;">Dear {html.escape(r['Employee Name'])},</p>
-  <p style="font-size:15px;line-height:1.6;margin:0 0 16px;">Thank you for completing the
-    <strong>{TEST_NAME} &ndash; {r['Test Month']}</strong>. Your result is given below.</p>
-  {_score_block(r)}
-  {_result_rows(r)}
-  <p style="font-size:13.5px;color:#6b7280;line-height:1.6;margin:0;">For any clarification regarding your result, please contact your reporting manager.</p>"""
-    send_email_async(r["Email"], f"Your Result - {TEST_NAME} - {r['Test Month']} | {COMPANY}",
-                     _mail_wrap("Your Assessment Result", inner,
-                                f"You scored {r['Correct Answers']}/{r['Total Questions']}"))
-
-    # 2) Admin: this employee's result + the full Excel sheet of all employees
-    inner = f"""
-  <p style="font-size:15px;line-height:1.6;margin:0 0 16px;">A candidate has submitted the
-    <strong>{TEST_NAME} &ndash; {r['Test Month']}</strong>. Summary below.</p>
-  {_score_block(r)}
-  {_result_rows(r)}
-  <p style="font-size:13.5px;color:#6b7280;line-height:1.6;margin:0;">
-    The attached Excel workbook (<em>{os.path.basename(RESULT_FILE)}</em>) contains the consolidated results
-    of all employees and the full activity log.</p>"""
-    send_email_async(ADMIN_EMAIL,
-                     f"Result: {r['Employee Name']} - {r['Correct Answers']}/{r['Total Questions']} ({r['Score %']}%) - {TEST_NAME} {r['Test Month']}",
-                     _mail_wrap("Assessment Result Notification", inner,
-                                f"{r['Employee Name']} scored {r['Correct Answers']}/{r['Total Questions']}"),
-                     attachment_path=RESULT_FILE)
 
 # ════════════════════════════════════════════════════════════════════
 #  FINISH TEST
@@ -563,7 +268,6 @@ def finalize_exam(st, status="Completed"):
     r = {
         "Date & Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "Employee Name": st["name"],
-        "Email": st["email"],
         "Test Month": month_label(st["test_month"]),
         "Status": status,
         "Correct Answers": correct,
@@ -586,7 +290,6 @@ def finalize_exam(st, status="Completed"):
 
     excel_write("Results", [r[h] for h in RESULT_HEADERS])
     log_event(st, status, f"Score {correct}/{total}")
-    send_result_mails(r)
     return r
 
 
@@ -669,11 +372,11 @@ LOGIN_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
     </div>
     <h3>Assessment guidelines</h3>
     <ol>
-      <li>Verify your email ID with the OTP sent to your mail (valid for {{ otp_secs }} seconds).</li>
+      <li>Sign in with your full name.</li>
       <li>The timer runs for the whole assessment ({{ minutes }} minutes).</li>
       <li>Do not switch tabs, minimise, or click outside this window &ndash; the session will be terminated.</li>
-      <li>If terminated, sign in again with the same email ID to continue where you left off.</li>
-      <li>Your result will be emailed to you after submission.</li>
+      <li>If terminated, sign in again with the same name to continue where you left off.</li>
+      <li>Your result is shown on the screen after you submit.</li>
     </ol>
   </section>
   <section class="form">
@@ -684,12 +387,10 @@ LOGIN_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
     <form method="post" autocomplete="on">
       <label class="f" for="name">Full name</label>
       <input id="name" type="text" name="name" placeholder="e.g. Priya Sharma" value="{{ name or '' }}" maxlength="80" required autofocus>
-      <label class="f" for="email">Email ID</label>
-      <input id="email" type="email" name="email" placeholder="name@imatiz.com" value="{{ email or '' }}" maxlength="120" required>
-      <button type="submit" class="btn btn-primary btn-block">Send OTP &rarr;</button>
+      <button type="submit" class="btn btn-primary btn-block">Start Assessment &rarr;</button>
     </form>
     <p class="muted" style="font-size:13px;margin-top:16px;line-height:1.6;">
-      An OTP will be sent to this email ID in the Assessment Attendance Confirmation mail. It is valid for {{ otp_secs }} seconds.</p>
+      Type your full name. If your session is terminated, type the same name again to continue.</p>
   </section>
 </div></main>
 """ + FOOTER + """</body></html>"""
@@ -707,7 +408,6 @@ RESUME_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 """ + TOPBAR + """
 <main><div class="card box">
   <h1>Welcome back, {{ name }}</h1>
-  <p class="lead">{{ email }}</p>
   <div class="alert alert-warn">
     {% if was_terminated %}
       <strong>Your last session was terminated</strong> &ndash; {{ reason }} on {{ terminated_at }}.
@@ -855,7 +555,7 @@ function terminate(reason) {
   terminated = true;
   const url = '/tab_cheat_end?reason=' + encodeURIComponent(reason);
   try { navigator.sendBeacon(url); } catch (e) {}   // tell the server immediately
-  alert(reason + " detected.\\n\\nYour session has been terminated.\\nSign in again with the same email ID to continue.");
+  alert(reason + " detected.\\n\\nYour session has been terminated.\\nSign in again with the same name to continue.");
   window.location.href = url;
 }
 document.addEventListener('visibilitychange', () => {
@@ -868,103 +568,47 @@ window.addEventListener('blur', () => terminate('Window focus lost'));
 RESULT_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <link rel="icon" type="image/png" href="data:image/png;base64,{{ logo }}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Assessment Submitted | {{ company }}</title>
+<title>Your Result | {{ company }}</title>
 <style>{{ css|safe }}
-.box{max-width:560px;margin:auto;padding:44px 40px;text-align:center;}
-.tick{width:76px;height:76px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;
-justify-content:center;margin:0 auto 20px;font-size:40px;font-weight:700;}
-.mailbox{display:flex;align-items:center;gap:14px;text-align:left;background:var(--brand-soft);border:1px solid #cddcf7;
-border-radius:10px;padding:16px 18px;margin:24px 0;}
-.mailbox .i{font-size:26px;} .mailbox b{color:var(--ink);word-break:break-all;}
-table{width:100%;border-collapse:collapse;font-size:14px;text-align:left;margin-top:6px;}
-td{padding:10px 4px;border-bottom:1px solid var(--line);} td:first-child{color:var(--muted);width:45%;}
+.box{max-width:580px;margin:auto;padding:40px;text-align:center;}
+.tick{width:68px;height:68px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;
+justify-content:center;margin:0 auto 18px;font-size:36px;font-weight:700;}
+.score{background:var(--brand-soft);border-radius:12px;padding:22px;margin:22px 0;}
+.score .l{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);}
+.score .v{font-size:40px;font-weight:700;color:var(--brand);margin:4px 0;}
+.score .p{font-size:16px;color:var(--text);}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:left;}
+td{padding:10px 4px;border-bottom:1px solid var(--line);} td:first-child{color:var(--muted);width:48%;}
 </style></head><body>
 """ + TOPBAR + """
 <main><div class="card box">
   <div class="tick">&#10003;</div>
   {% if already %}
     <h1>Assessment already completed</h1>
-    <p class="lead" style="margin-bottom:0;">You have already completed the {{ test_name }} for {{ r['Test Month'] }}.</p>
+    <p class="lead" style="margin-bottom:0;">You have already completed the {{ test_name }} for {{ r['Test Month'] }}. Your result is below.</p>
   {% else %}
     <h1>Thank you, {{ r['Employee Name'] }}!</h1>
-    <p class="lead" style="margin-bottom:0;">Your {{ test_name }} &ndash; {{ r['Test Month'] }} has been submitted successfully.</p>
+    <p class="lead" style="margin-bottom:0;">Your {{ test_name }} &ndash; {{ r['Test Month'] }} has been submitted.</p>
   {% endif %}
   {% if note %}<div class="alert alert-warn" style="margin:20px 0 0;text-align:left;">{{ note }}</div>{% endif %}
-  <div class="mailbox"><div class="i">&#9993;</div>
-    <div>Your result {% if already %}was{% else %}has been{% endif %} sent to your email ID<br><b>{{ r['Email'] }}</b></div></div>
+  <div class="score">
+    <div class="l">Your score</div>
+    <div class="v">{{ r['Correct Answers'] }} / {{ r['Total Questions'] }}</div>
+    <div class="p">{{ r['Score %'] }}%</div>
+    <span class="pill {{ 'pill-ok' if r['Status'] == 'Completed' else 'pill-bad' }}" style="margin-top:10px;">{{ r['Status'] }}</span>
+  </div>
   <table>
     <tr><td>Candidate name</td><td>{{ r['Employee Name'] }}</td></tr>
     <tr><td>Submitted on</td><td>{{ r['Date & Time'] }}</td></tr>
+    <tr><td>Correct answers</td><td style="color:var(--ok);font-weight:600;">{{ r['Correct Answers'] }}</td></tr>
+    <tr><td>Wrong answers</td><td style="color:var(--bad);font-weight:600;">{{ r['Wrong Answers'] }}</td></tr>
+    <tr><td>Questions skipped</td><td>{{ r['Skipped Questions'] }}</td></tr>
+    <tr><td>Time taken</td><td>{{ r['Time Taken (mm:ss)'] }}</td></tr>
+    <tr><td>Attempts</td><td>{{ r['Attempts'] }}</td></tr>
   </table>
-  <p class="muted" style="font-size:13px;margin:22px 0 0;line-height:1.6;">
-    Please check your inbox (and the Spam / Promotions folder) in a few minutes.<br>
-    You may now close this window.</p>
+  <p class="muted" style="font-size:13px;margin:22px 0 0;line-height:1.6;">You may now close this window.</p>
 </div></main>
 """ + FOOTER + """</body></html>"""
-
-
-OTP_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<link rel="icon" type="image/png" href="data:image/png;base64,{{ logo }}">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Verify OTP | {{ company }}</title>
-<style>{{ css|safe }}
-.box{max-width:500px;margin:auto;padding:40px;text-align:center;}
-.ic{width:64px;height:64px;border-radius:50%;background:var(--brand-soft);color:var(--brand);display:flex;align-items:center;
-justify-content:center;margin:0 auto 18px;font-size:30px;}
-.otp{width:100%;text-align:center;font-size:30px !important;letter-spacing:14px;font-weight:700;padding:14px !important;
-font-family:Consolas,"Courier New",monospace;}
-.count{margin:16px 0 4px;font-size:14px;color:var(--muted);}
-.count b{color:var(--brand);font-variant-numeric:tabular-nums;}
-.count.exp{color:var(--bad);font-weight:600;}
-.row{display:flex;gap:12px;margin-top:18px;}
-.row .btn{flex:1;}
-.btn[disabled]{opacity:.45;cursor:not-allowed;}
-</style></head><body>
-""" + TOPBAR + """
-<main><div class="card box">
-  <div class="ic">&#128274;</div>
-  <h1>Verify your email</h1>
-  <p class="lead">We have sent a 6-digit OTP in the <strong>Assessment Attendance Confirmation</strong> mail to<br>
-    <strong style="color:var(--ink)">{{ email }}</strong></p>
-  {% if msg %}<div class="alert {{ 'alert-info' if ok_msg else 'alert-bad' }}">{{ msg|safe }}</div>{% endif %}
-  <form method="post" id="vf">
-    <input type="hidden" name="action" value="verify">
-    <input class="otp" type="text" name="otp" id="otp" inputmode="numeric" autocomplete="one-time-code"
-           pattern="[0-9]{6}" maxlength="6" placeholder="------" required autofocus>
-    <div class="count" id="count">OTP valid for <b id="secs">{{ seconds_left }}</b> seconds</div>
-    <button type="submit" class="btn btn-primary btn-block" id="verify-btn">Verify &amp; Continue &rarr;</button>
-  </form>
-  <form method="post" id="rf">
-    <input type="hidden" name="action" value="resend">
-    <div class="row">
-      <a href="/" class="btn btn-ghost">Change email</a>
-      <button type="submit" class="btn btn-ghost" id="resend-btn" disabled>Resend OTP</button>
-    </div>
-  </form>
-  <p class="muted" style="font-size:12.5px;margin-top:18px;">Didn't get it? Check Spam / Promotions. You can resend once the OTP expires.</p>
-</div></main>
-""" + FOOTER + """
-<script>
-let left = {{ seconds_left }};
-const secs = document.getElementById('secs'), count = document.getElementById('count');
-const resend = document.getElementById('resend-btn'), verify = document.getElementById('verify-btn');
-const otp = document.getElementById('otp');
-otp.addEventListener('input', () => { otp.value = otp.value.replace(/[^0-9]/g, '').slice(0, 6); });
-function tick() {
-  if (left <= 0) {
-    count.className = 'count exp';
-    count.innerHTML = 'OTP expired &ndash; please click <b style="color:inherit">Resend OTP</b>';
-    resend.disabled = false; verify.disabled = true; otp.disabled = true;
-    return false;
-  }
-  secs.textContent = left;
-  return true;
-}
-if (tick()) {
-  const t = setInterval(() => { left--; if (!tick()) clearInterval(t); }, 1000);
-}
-</script>
-</body></html>"""
 
 
 def _page(template, chip=None, **kw):
@@ -974,18 +618,18 @@ def _page(template, chip=None, **kw):
         logo=LOGO_PNG_B64, **kw)
 
 
-def render_login(msg="", info="", name="", email=""):
+def render_login(msg="", info="", name=""):
     try:
         qcount = len(load_questions())
     except Exception:
         qcount = None
     return _page(LOGIN_HTML, month=month_label(current_test_month()),
-                 minutes=EXAM_DURATION_SECONDS // 60, qcount=qcount, otp_secs=OTP_VALID_SECONDS,
-                 msg=msg, info=info, name=name, email=email)
+                 minutes=EXAM_DURATION_SECONDS // 60, qcount=qcount,
+                 msg=msg, info=info, name=name)
 
 
 def render_result(r, note="", already=False):
-    """Confirmation page only - the score is NOT shown here, it is sent by mail."""
+    """Shows the employee ONLY their own result, on screen. No mail is sent."""
     return _page(RESULT_HTML, chip=r["Test Month"], r=r, note=note, already=already)
 
 # ════════════════════════════════════════════════════════════════════
@@ -997,66 +641,18 @@ def login():
         msg = ""
         if request.args.get("terminated") == "yes":
             msg = ("Your session was terminated because the test window lost focus "
-                   "(tab switch / minimise). Sign in with the same email ID to continue.")
+                   "(tab switch / minimise). Sign in with the same name to continue.")
         elif request.args.get("expired") == "yes":
-            msg = "This session is no longer active (it was continued in another window). Sign in with your email ID to continue."
+            msg = "This session is no longer active (it was continued in another window). Sign in with your name to continue."
         return render_login(msg=msg)
 
     name = re.sub(r"\s+", " ", request.form.get("name", "")).strip()
-    email = request.form.get("email", "").strip().lower()
-
     if not name or len(name) > 80:
-        return render_login(msg="Please enter your full name.", name=name, email=email)
-    if not EMAIL_RE.match(email) or len(email) > 120:
-        return render_login(msg="Please enter a valid email ID.", name=name, email=email)
+        return render_login(msg="Please enter your full name.", name=name)
+    # The name is the key: same name (any capital/small letters) = same employee
+    emp_id = name.upper()
 
-    st = get_state(email)
-
-    # Already finished this month's test
-    if st and st["status"] == "completed" and not ALLOW_RETAKE_SAME_MONTH:
-        return render_result(st["result"], already=True)
-
-    # Send OTP (inside the Assessment Attendance Confirmation mail) and ask for it
-    resuming = bool(st and st["status"] == "in_progress")
-    issue_otp(st["name"] if resuming else name, email, resuming)
-    session.clear()
-    session["otp_email"] = email
-    session["otp_name"] = name
-    return redirect(url_for("verify_otp"))
-
-
-def render_otp(email, msg="", ok_msg=False):
-    return _page(OTP_HTML, email=email, msg=msg, ok_msg=ok_msg,
-                 seconds_left=otp_seconds_left(email))
-
-
-@app.route("/verify", methods=["GET", "POST"])
-def verify_otp():
-    email = session.get("otp_email")
-    name = session.get("otp_name")
-    if not email:
-        return redirect(url_for("login"))
-
-    if request.method == "GET":
-        return render_otp(email)
-
-    st = get_state(email)
-    resuming = bool(st and st["status"] == "in_progress")
-
-    if request.form.get("action") == "resend":
-        if otp_seconds_left(email) > 0:
-            return render_otp(email, "Your current OTP is still valid. You can resend it once it expires.")
-        issue_otp(st["name"] if resuming else name, email, resuming)
-        return render_otp(email, "A new OTP has been sent to your email ID.", ok_msg=True)
-
-    ok, err = check_otp(email, request.form.get("otp", "").strip())
-    if not ok:
-        return render_otp(email, err)
-
-    # ── OTP verified ──
-    session.pop("otp_email", None)
-    session.pop("otp_name", None)
-    st = get_state(email)
+    st = get_state(emp_id)
 
     if st and st["status"] == "completed":
         if not ALLOW_RETAKE_SAME_MONTH:
@@ -1070,10 +666,10 @@ def verify_otp():
             session.clear()
             return render_result(r, note="Your time had run out, so your test was submitted automatically.")
         session.clear()
-        session["pending_resume_email"] = email
+        session["pending_resume_id"] = emp_id
         return _page(
             RESUME_HTML, chip=month_label(st["test_month"]),
-            name=st["name"], email=st["email"],
+            name=st["name"],
             was_terminated=st.get("last_terminated_at") is not None and not st.get("active"),
             reason=st.get("last_termination_reason", "tab switch"),
             terminated_at=st.get("last_terminated_at", ""),
@@ -1086,13 +682,13 @@ def verify_otp():
     try:
         questions = load_questions()
     except Exception as e:
-        return render_login(msg=f"Error loading questions: {e}", name=name, email=email), 500
+        return render_login(msg=f"Error loading questions: {e}", name=name), 500
 
     order = list(range(len(questions)))
     random.shuffle(order)          # every employee gets a different random order
     st = {
         "name": name,
-        "email": email,
+        "emp_id": emp_id,
         "test_month": current_test_month(),
         "status": "in_progress",
         "question_order": order,
@@ -1108,18 +704,58 @@ def verify_otp():
     }
     save_state(st)
     session.clear()
-    session["email"] = email
+    session["emp_id"] = emp_id
     session["token"] = st["token"]
-    log_event(st, "Started", "OTP verified")
+    log_event(st, "Started")
     return redirect(url_for("test"))
+
+
+ADMIN_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<link rel="icon" type="image/png" href="data:image/png;base64,{{ logo }}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Admin | {{ company }}</title>
+<style>{{ css|safe }} .box{max-width:440px;margin:auto;padding:36px;}</style></head><body>
+""" + TOPBAR + """
+<main><div class="card box">
+  <h1>Admin &ndash; Results</h1>
+  <p class="lead">Enter the admin password to download the results Excel (all employees + activity log).</p>
+  {% if msg %}<div class="alert alert-bad">{{ msg }}</div>{% endif %}
+  <form method="post">
+    <label class="f" for="pw">Admin password</label>
+    <input id="pw" type="password" name="password" required autofocus
+      style="width:100%;padding:12px 14px;font-size:15px;border:1px solid #d1d5db;border-radius:8px;">
+    <button type="submit" class="btn btn-primary btn-block">Download Excel</button>
+  </form>
+</div></main>
+""" + FOOTER + """</body></html>"""
+
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin():
+    """Admin downloads performance_results.xlsx. Password = ADMIN_PASSWORD (Render > Environment)."""
+    if not ADMIN_PASSWORD:
+        return ("Admin page is off. Set ADMIN_PASSWORD in Render > Environment "
+                "(or in app.py) to turn it on.", 404)
+    if request.method == "GET":
+        return _page(ADMIN_HTML, chip="Admin")
+    if not hmac.compare_digest(request.form.get("password", "").encode(), ADMIN_PASSWORD.encode()):
+        time.sleep(1)
+        return _page(ADMIN_HTML, chip="Admin", msg="Wrong password.")
+    with _excel_lock:
+        if not os.path.exists(RESULT_FILE):
+            _new_workbook().save(RESULT_FILE)
+        data = open(RESULT_FILE, "rb").read()
+    return send_file(io.BytesIO(data), as_attachment=True,
+                     download_name=f"performance_results_{datetime.now():%Y%m%d_%H%M}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 @app.route("/resume", methods=["POST"])
 def resume():
-    email = session.get("pending_resume_email")
-    if not email:
+    emp_id = session.get("pending_resume_id")
+    if not emp_id:
         return redirect(url_for("login"))
-    st = get_state(email)
+    st = get_state(emp_id)
     if not st or st["status"] != "in_progress":
         return redirect(url_for("login"))
 
@@ -1132,7 +768,7 @@ def resume():
     save_state(st)
 
     session.clear()
-    session["email"] = email
+    session["emp_id"] = emp_id
     session["token"] = st["token"]
     log_event(st, "Resumed", f"From question {st['current'] + 1}, time left {fmt_seconds(st['remaining_at_resume'])}")
     return redirect(url_for("test"))
@@ -1142,7 +778,7 @@ def resume():
 def test():
     st = current_session_state()
     if not st:
-        if session.get("email"):
+        if session.get("emp_id"):
             return redirect(url_for("login", expired="yes"))
         return redirect(url_for("login"))
 
@@ -1225,7 +861,7 @@ def test():
 @app.route("/tab_cheat_end", methods=["GET", "POST"])
 def tab_cheat_end():
     """Called when the employee switches tab / minimises / leaves the window.
-    The test is paused (clock stopped) and can be continued later with the same email."""
+    The test is paused (clock stopped) and can be continued later with the same name."""
     st = current_session_state()
     if st and st.get("active"):
         reason = (request.args.get("reason") or "Tab switch")[:60]
@@ -1475,11 +1111,7 @@ if __name__ == "__main__":
     print(f"   {COMPANY} - {TEST_NAME}")
     print(f"   Questions : {EXCEL_FILE}")
     print(f"   Results   : {RESULT_FILE}")
-    print(f"   Admin mail: {ADMIN_EMAIL}")
-    if SENDER_PASSWORD:
-        print(f"   Mail      : sending from {SENDER_EMAIL}")
-    else:
-        print("   Mail      : GMAIL_APP_PASSWORD is empty in app.py -> mails saved in the 'outbox' folder")
+    print(f"   Admin     : /admin  ({'ON' if ADMIN_PASSWORD else 'OFF - set ADMIN_PASSWORD'})")
     port = int(os.environ.get("PORT", 5000))
     print(f"   Open → http://127.0.0.1:{port}")
     print("═" * 80)

@@ -3,28 +3,29 @@ services:
   - type: web
     name: imatiz-performance-test
     runtime: python
-    # Free plan BLOCKS Gmail mail ports (465/587). Starter (paid) is needed for mails.
-    plan: starter
+    # No mails are sent, so the FREE plan works.
+    # BUT on Free, saved files (results, running tests) are wiped whenever the app
+    # restarts or sleeps (after 15 min with no visitors). Download the Excel from
+    # /admin after each test session - or use the paid plan + disk below.
+    plan: free
     buildCommand: pip install -r requirements.txt
-    # 1 worker only: OTPs are kept in memory, so all requests must hit the same process.
+    # 1 worker only: test progress is shared through one process.
     startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: TZ
-        value: Asia/Kolkata          # mail dates/times in Indian time, not UTC
+        value: Asia/Kolkata          # dates/times in Indian time, not UTC
       - key: FLASK_DEBUG
         value: "0"
       - key: KT_SECRET_KEY
         generateValue: true          # Render makes a random secret
-      - key: GMAIL_ID
-        value: santhoshimatiz@gmail.com
-      - key: GMAIL_APP_PASSWORD
-        sync: false                  # Render asks you for it - it is NOT stored in GitHub
-      - key: DATA_DIR
-        value: /var/data
-    # Keeps results + running tests safe across restarts/redeploys.
-    disk:
-      name: results
-      mountPath: /var/data
-      sizeGB: 1
+      - key: ADMIN_PASSWORD
+        sync: false                  # Render asks you for it - NOT stored in GitHub
+    # To keep results permanently: change plan above to "starter" (paid),
+    # then remove the "#" from the 5 lines below.
+    # disk:
+    #   name: results
+    #   mountPath: /var/data
+    #   sizeGB: 1
+    # (and add an envVar  DATA_DIR = /var/data)

@@ -3,7 +3,6 @@ performance_results.xlsx
 performance_results_pending.csv
 test_sessions.json
 test_sessions.json.tmp
-outbox/
 
 # Secrets
 .env
