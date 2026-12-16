@@ -1,0 +1,30 @@
+# Render Blueprint - Render reads this automatically (New > Blueprint).
+services:
+  - type: web
+    name: imatiz-performance-test
+    runtime: python
+    # Free plan BLOCKS Gmail mail ports (465/587). Starter (paid) is needed for mails.
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    # 1 worker only: OTPs are kept in memory, so all requests must hit the same process.
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: TZ
+        value: Asia/Kolkata          # mail dates/times in Indian time, not UTC
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: KT_SECRET_KEY
+        generateValue: true          # Render makes a random secret
+      - key: GMAIL_ID
+        value: santhoshimatiz@gmail.com
+      - key: GMAIL_APP_PASSWORD
+        sync: false                  # Render asks you for it - it is NOT stored in GitHub
+      - key: DATA_DIR
+        value: /var/data
+    # Keeps results + running tests safe across restarts/redeploys.
+    disk:
+      name: results
+      mountPath: /var/data
+      sizeGB: 1
